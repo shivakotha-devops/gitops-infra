@@ -1,0 +1,97 @@
+// Drift Detection Pipeline
+// Run as a separate Jenkins job on a daily cron trigger.
+// Detects when real AWS infrastructure has drifted from the Terraform state in Git.
+
+pipeline {
+  agent { label 'terraform' }
+
+  environment {
+    TF_DIR             = "environments/dev"
+    TF_VAR_FILE        = "terraform.tfvars"
+    AWS_CREDENTIALS_ID = "aws-dev-credentials"
+    TF_IN_AUTOMATION   = "true"
+    TF_CLI_ARGS        = "-no-color"
+  }
+
+  triggers {
+    cron('H 6 * * 1-5')   // Weekdays at ~06:00
+  }
+
+  options {
+    timeout(time: 20, unit: 'MINUTES')
+    buildDiscarder(logRotator(numToKeepStr: '30'))
+  }
+
+  stages {
+
+    stage('Checkout') {
+      steps { checkout scm }
+    }
+
+    stage('Terraform Init') {
+      steps {
+        withCredentials([[
+          $class           : 'AmazonWebServicesCredentialsBinding',
+          credentialsId    : env.AWS_CREDENTIALS_ID,
+          accessKeyVariable: 'AWS_ACCESS_KEY_ID',
+          secretKeyVariable: 'AWS_SECRET_ACCESS_KEY'
+        ]]) {
+          dir(env.TF_DIR) {
+            sh 'terraform init -input=false -reconfigure'
+          }
+        }
+      }
+    }
+
+    stage('Drift Check') {
+      steps {
+        withCredentials([[
+          $class           : 'AmazonWebServicesCredentialsBinding',
+          credentialsId    : env.AWS_CREDENTIALS_ID,
+          accessKeyVariable: 'AWS_ACCESS_KEY_ID',
+          secretKeyVariable: 'AWS_SECRET_ACCESS_KEY'
+        ]]) {
+          dir(env.TF_DIR) {
+            script {
+              def exitCode = sh(
+                script: '''
+                  terraform plan \
+                    -input=false \
+                    -var-file="${TF_VAR_FILE}" \
+                    -detailed-exitcode \
+                    -no-color 2>&1 | tee drift-report.txt
+                  exit ${PIPESTATUS[0]}
+                ''',
+                returnStatus: true
+              )
+
+              if (exitCode == 2) {
+                // Changes detected = drift
+                currentBuild.result = 'UNSTABLE'
+                echo "DRIFT DETECTED — infrastructure does not match Git state."
+                echo "Review drift-report.txt in Build Artifacts."
+                // Uncomment to send a Slack alert on drift:
+                // slackSend channel: '#infra-alerts', color: 'warning',
+                //   message: "DRIFT DETECTED in DEV. Check: ${env.BUILD_URL}"
+              } else if (exitCode != 0) {
+                error("terraform plan failed with exit code ${exitCode}")
+              } else {
+                echo "No drift detected. Infrastructure matches Git state."
+              }
+            }
+          }
+        }
+      }
+      post {
+        always {
+          archiveArtifacts artifacts: "${env.TF_DIR}/drift-report.txt", allowEmptyArchive: true
+        }
+      }
+    }
+
+  }
+
+  post {
+    always { cleanWs() }
+  }
+}
